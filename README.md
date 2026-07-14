@@ -318,58 +318,108 @@ python3 ./scripts/cli.py report --session smoke-demo
 
 ## Troubleshooting
 
+### Report shows only 2 tool calls (or wrong session)
+
+`/tracecapture` and `:report` read **trace files on disk**, not Grok’s
+internal session transcript. If you pass `--session latest` (or omit a
+session id), the CLI picks the newest directory under
+`~/.grok/tracecapture/traces/` — which may be a synthetic smoke test
+(`execbit-test`, `nodata-999`) written by manual `record.sh` runs, **not**
+the interactive session you care about.
+
+Example: session `019f5fb9-…` can show **28** real tools in Grok’s
+`events.jsonl` (`read_file`, `web_search`, `run_terminal_command`, …) while
+tracecapture has **zero** files for that id because **hooks never ran** for
+it. The “2 tool calls” were unrelated 1-event synthetic sessions.
+
+```bash
+# What Grok actually did in a session:
+python3 - <<'PY'
+import json, collections
+p = ".../sessions/.../019f5fb9-.../events.jsonl"
+c = collections.Counter()
+for line in open(p):
+    o = json.loads(line)
+    if o.get("type") == "tool_started":
+        c[o["tool_name"]] += 1
+print(dict(c), "total", sum(c.values()))
+PY
+
+# What tracecapture recorded (may be empty / different ids):
+ls ~/.grok/tracecapture/traces/
+/tracecapture --session 019f5fb9-5c8f-71e3-8a24-b1aebfdfde21
+```
+
 ### Hooks never fire / no traces after install (even with `--trust`)
 
-This is the most common setup miss. Checklist in order:
+**Root cause on Grok 0.2.x (verified on 0.2.101):** plugin discovery sets
+`has_hooks=true` and `grok inspect` lists `file plugin: tracecapture`, but
+runtime hook discovery only loads **global** (`~/.grok/hooks/*.json`) and
+**project** hooks. Plugin `hooks/hooks.json` is **not** expanded into the
+dispatcher (`total_hooks` stays at the global count; only
+`hook_name=global/...` ever completes). greenlight/toolfidelity plugin
+hooks are affected the same way.
+
+**Fix:** `/tracecapture:init` installs a **global-hook bridge** at
+`~/.grok/hooks/tracecapture.json` that calls this install’s
+`scripts/record.sh` with absolute paths. Then **start a new Grok session**
+(hooks load at session start only).
+
+Checklist:
 
 | Check | How |
 |-------|-----|
 | 1. Installed with trust | `grok plugin install . --trust` (without `--trust`, install aborts) |
 | 2. **Enabled** | `grok plugin enable tracecapture` — or add `"tracecapture"` under `[plugins] enabled` in `~/.grok/config.toml` |
-| 3. **New session** | Hooks are loaded at **session start**. Install/enable mid-session does not attach hooks; quit and reopen Grok |
-| 4. Hooks visible | `/hooks` (or Ctrl+L → Hooks). You should see plugin hooks for `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `Stop`, `SessionEnd` |
-| 5. Hook enabled | In the Hooks tab, ensure the tracecapture rows are not `[disabled]` (Space toggles) |
+| 3. **Global bridge** | `ls ~/.grok/hooks/tracecapture.json` — re-run `/tracecapture:init` if missing |
+| 4. **New session** | Quit and reopen Grok (or a new headless `-p` run). Mid-session install does not attach hooks |
+| 5. Hooks visible | `/hooks` (or Ctrl+L → Hooks). Look for **global/tracecapture** on SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, PostToolUseFailure, Stop, SessionEnd |
 | 6. Capture not off | Config `enabled: true` (default). Env `TRACECAPTURE_ENABLED=0` disables writes |
 | 7. Traces path | `$GROK_PLUGIN_DATA/traces/` or fallback `~/.grok/tracecapture/traces/` |
 
 ```bash
-# Verify enablement in config
+# Verify enablement + bridge
 grep -A20 '\[plugins\]' ~/.grok/config.toml
+ls -la ~/.grok/hooks/tracecapture.json
 
 # After a tool-using turn in a fresh session:
 ls -la "${GROK_PLUGIN_DATA:-$HOME/.grok/tracecapture}/traces/"
 /tracecapture --session latest
 ```
 
-**`--trust` vs enable:**  
-`--trust` allows the plugin’s hooks/MCP to *be eligible* to run.  
-`grok plugin enable` (or `[plugins] enabled`) actually *loads* the plugin.
-Both are required.
+**`--trust` vs enable vs bridge:**  
+`--trust` allows the plugin to *be eligible*.  
+`grok plugin enable` loads skills/commands.  
+The **global-hook bridge** is what actually records on Grok 0.2.x until
+plugin hooks are dispatched by the runtime.
 
 **Sparse traces (only `tool_call`, no prompt/result):**  
 Often means only some events fired, the session started before hooks loaded,
 or you are inspecting a synthetic/partial session. Fix with a full restart
-after enable, then run a normal multi-tool turn and re-check.
+after init, then run a normal multi-tool turn and re-check.
 
 ### Slash commands work but recorder writes nothing
 
 Commands (`/tracecapture`, `:report`) only **read** existing files. They do
 not activate hooks. If inspect shows “No sessions found”:
 
-1. Hooks never wrote (see table above).
+1. Hooks never wrote (see table above — especially the global bridge).
 2. You are looking at a different storage root than the hooks used  
    (`GROK_PLUGIN_DATA` vs `~/.grok/tracecapture` fallback).
 3. `enabled: false` or deny-list filtered every tool.
+4. You asked for a session id that never produced a `traces/<id>/` dir.
 
 ### `/hooks` empty for this plugin
 
 - Plugin not in `[plugins] enabled`.
 - Session not restarted after install.
+- Only the **plugin** row is empty while **global/tracecapture** is present —
+  that is expected on 0.2.x; recording still works via the bridge.
 - `disable_plugins = true` in `~/.grok/pager.toml` hides the UI (hooks may
   still run — check the traces dir).
 - Debug:  
-  `RUST_LOG=debug GROK_LOG_FILE=/tmp/grok.log grok`  
-  then inspect `/tmp/grok.log` for hook load/exec errors.
+  `grok -p "use list_dir on ." --always-approve --debug-file /tmp/grok.log`  
+  then inspect `/tmp/grok.log` for `total_hooks=` and `hook_name=global/tracecapture`.
 
 ### Hook command path / `GROK_PLUGIN_ROOT`
 

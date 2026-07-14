@@ -549,6 +549,71 @@ def cmd_export(args) -> int:
     return 0
 
 
+def _install_global_hook_bridge(root: Path) -> Path:
+    """Install ~/.grok/hooks/tracecapture.json so recording works.
+
+    Grok 0.2.101 discovers plugin hooks (has_hooks=true / grok inspect lists
+    them) but does not expand plugin hooks/hooks.json into the runtime
+    dispatcher — only global (~/.grok/hooks) and project hooks run. The
+    bridge calls this install's record.sh with an absolute path so
+    GROK_PLUGIN_ROOT is not required.
+    """
+    record = (root / "scripts" / "record.sh").resolve()
+    if not record.is_file():
+        raise FileNotFoundError("record.sh missing at %s" % record)
+    try:
+        record.chmod(record.stat().st_mode | 0o111)
+    except OSError:
+        pass
+
+    # Quote path for shell; record.sh always exits 0 / fail-open.
+    cmd = '"%s"' % str(record).replace('"', '\\"')
+    events = {
+        "SessionStart": ("session_start", 5),
+        "UserPromptSubmit": ("user_prompt", 3),
+        "PreToolUse": ("pre_tool", 3),
+        "PostToolUse": ("post_tool", 3),
+        "PostToolUseFailure": ("post_tool_failure", 3),
+        "Stop": ("stop", 3),
+        "SessionEnd": ("session_end", 5),
+    }
+    hooks: Dict[str, Any] = {}
+    for event, (kind, timeout) in events.items():
+        hooks[event] = [
+            {
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": "%s %s" % (cmd, kind),
+                        "timeout": timeout,
+                    }
+                ]
+            }
+        ]
+
+    payload = {
+        "description": (
+            "tracecapture global-hook bridge — records prompt→tool→result "
+            "(plugin hooks/hooks.json is discovered but not dispatched on "
+            "Grok 0.2.x; this file is the active recorder)"
+        ),
+        "hooks": hooks,
+    }
+
+    dest_dir = Path.home() / ".grok" / "hooks"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    # Drop the temporary debug probe if present.
+    debug = dest_dir / "tracecapture-debug.json"
+    if debug.is_file():
+        try:
+            debug.unlink()
+        except OSError:
+            pass
+    dest = dest_dir / "tracecapture.json"
+    dest.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return dest
+
+
 def cmd_init(args) -> int:
     workspace = Path(args.workspace) if args.workspace else Path.cwd()
     root = lib.plugin_root()
@@ -573,6 +638,13 @@ def cmd_init(args) -> int:
         ws_cfg.write_text(dest.read_text(encoding="utf-8"), encoding="utf-8")
         print("wrote %s" % ws_cfg)
 
+    # Global-hook bridge (required on Grok 0.2.x — plugin hooks not dispatched)
+    try:
+        bridge = _install_global_hook_bridge(root)
+        print("wrote %s  (global-hook bridge)" % bridge)
+    except Exception as exc:
+        print("WARN: could not install global-hook bridge: %s" % exc, file=sys.stderr)
+
     cfg = lib.load_config(str(workspace))
     traces, fallback = lib.resolve_storage_dir(cfg)
     print()
@@ -582,8 +654,11 @@ def cmd_init(args) -> int:
     print("  storage:       %s" % traces)
     if fallback:
         print("  note:          GROK_PLUGIN_DATA unset → fallback ~/.grok/tracecapture")
-    print("  hooks:         hooks/hooks.json (SessionStart, UserPromptSubmit,")
-    print("                 PreToolUse, PostToolUse, PostToolUseFailure, Stop, SessionEnd)")
+    print("  hooks:         ~/.grok/hooks/tracecapture.json (active bridge)")
+    print("                 + hooks/hooks.json (plugin copy; not dispatched on 0.2.x)")
+    print()
+    print("IMPORTANT: Restart Grok (or start a new session). Hooks load at session")
+    print("start — an already-open session will not pick up the bridge.")
     print()
     print("PRIVACY: With --trust, hooks record real session content (prompts, tool")
     print("args, and optionally results) to local disk only. Nothing is sent over the")

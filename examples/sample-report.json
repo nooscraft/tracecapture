@@ -1,0 +1,73 @@
+{
+  "generated_at": "2026-07-14T07:54:37.155Z",
+  "traces_root": "/Users/oshadhagunawardena/Projects/personal/tracecapture/examples/sample-data/traces",
+  "sessions": [
+    "sample-session"
+  ],
+  "event_count": 9,
+  "prompts": 1,
+  "assistants": 1,
+  "turns_total": 1,
+  "turns_with_tools": 1,
+  "turns_with_no_tools": 0,
+  "tools": {
+    "list_dir": {
+      "calls": 1,
+      "errors": 0,
+      "error_rate": 0.0,
+      "duration_ms": {
+        "count": 1,
+        "p50": 8.0,
+        "p95": 8.0,
+        "max": 8.0
+      },
+      "top_arg_shapes": [
+        [
+          "target_directory",
+          1
+        ]
+      ]
+    },
+    "read_file": {
+      "calls": 1,
+      "errors": 0,
+      "error_rate": 0.0,
+      "duration_ms": {
+        "count": 1,
+        "p50": 15.0,
+        "p95": 15.0,
+        "max": 15.0
+      },
+      "top_arg_shapes": [
+        [
+          "limit,target_file",
+          1
+        ]
+      ]
+    },
+    "run_terminal_command": {
+      "calls": 1,
+      "errors": 1,
+      "error_rate": 1.0,
+      "duration_ms": {
+        "count": 1,
+        "p50": 4.0,
+        "p95": 4.0,
+        "max": 4.0
+      },
+      "top_arg_shapes": [
+        [
+          "command,password",
+          1
+        ]
+      ]
+    }
+  },
+  "top_failing_tools": [
+    {
+      "tool": "run_terminal_command",
+      "errors": 1,
+      "error_rate": 1.0
+    }
+  ]
+}

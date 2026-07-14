@@ -1,0 +1,13 @@
+{
+  "capture_level": "args",
+  "cwd": "/Users/oshadhagunawardena/Projects/personal/tracecapture",
+  "ended_at": "2026-07-14T07:54:37.115Z",
+  "env": {
+    "grok_session_id": "sample-session",
+    "has_plugin_data": true
+  },
+  "model": "grok-sample",
+  "plugin_version": "1.0.0",
+  "session_id": "sample-session",
+  "started_at": "2026-07-14T07:54:36.723Z"
+}

@@ -1,0 +1,30 @@
+{
+  "name": "tracecapture",
+  "owner": {
+    "name": "nooscraft",
+    "url": "https://github.com/nooscraft"
+  },
+  "description": "Passive hook-based recorder for real Grok tool-use",
+  "plugins": [
+    {
+      "name": "tracecapture",
+      "source": {
+        "type": "local",
+        "path": "."
+      },
+      "description": "Passive hook-based recorder for real Grok tool-use: logs prompt→tool-call→result locally, with redaction and bounded storage.",
+      "version": "1.0.0",
+      "category": "development",
+      "homepage": "https://github.com/nooscraft/tracecapture",
+      "keywords": [
+        "observability",
+        "tracing",
+        "tool-use",
+        "hooks",
+        "logging",
+        "audit",
+        "production"
+      ]
+    }
+  ]
+}

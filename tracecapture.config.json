@@ -1,0 +1,17 @@
+{
+  "enabled": true,
+  "capture_level": "args",
+  "record_results": true,
+  "tools": {
+    "allow": [],
+    "deny": []
+  },
+  "max_payload_bytes": 4096,
+  "rotate_bytes": 10485760,
+  "retention_days": 14,
+  "redact": {
+    "extra_patterns": [],
+    "extra_fields": ["password", "token", "secret", "api_key", "apikey", "authorization", "auth", "credential", "private_key"]
+  },
+  "storage_dir": ""
+}

@@ -1,0 +1,21 @@
+{
+  "name": "tracecapture",
+  "version": "1.0.0",
+  "description": "Passive hook-based recorder for real Grok tool-use: logs prompt→tool-call→result locally, with redaction and bounded storage.",
+  "author": {
+    "name": "nooscraft",
+    "url": "https://github.com/nooscraft"
+  },
+  "homepage": "https://github.com/nooscraft/tracecapture",
+  "repository": "https://github.com/nooscraft/tracecapture",
+  "license": "Apache-2.0",
+  "keywords": [
+    "observability",
+    "tracing",
+    "tool-use",
+    "hooks",
+    "logging",
+    "audit",
+    "production"
+  ]
+}

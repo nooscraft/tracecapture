@@ -6,16 +6,18 @@ updates per-session state atomically. Always exits 0 (never blocks the app).
 
 Usage: record.py <event_kind>
   event_kind: session_start | user_prompt | pre_tool | post_tool |
-              post_tool_failure | stop | session_end | auto
+              post_tool_failure | subagent_start | subagent_stop |
+              stop | session_end | auto
 """
 from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 # Ensure scripts/ is on path
 _SCRIPTS = Path(__file__).resolve().parent
@@ -62,6 +64,12 @@ def _event_kind_from_payload(payload: dict, forced: str) -> str:
         "posttooluse": "post_tool",
         "post_tool_use_failure": "post_tool_failure",
         "posttoolusefailure": "post_tool_failure",
+        "subagent_start": "subagent_start",
+        "subagentstart": "subagent_start",
+        "subagent_stop": "subagent_stop",
+        "subagentstop": "subagent_stop",
+        "subagent_end": "subagent_stop",
+        "subagentend": "subagent_stop",
         "stop": "stop",
         "stop_failure": "stop",
         "stopfailure": "stop",
@@ -104,6 +112,259 @@ def _extract_common(payload: dict) -> Dict[str, Any]:
         "model": model,
         "ts": ts if isinstance(ts, str) else lib.iso_now(),
     }
+
+
+def _extract_agent_context(payload: dict) -> Dict[str, Any]:
+    """Best-effort agent/subagent identity from hook stdin + env.
+
+    Grok documents SubagentStart/Stop events but does not fully publish the
+    payload schema. Probe common aliases (Grok + Claude/Cursor-style).
+    """
+    if not isinstance(payload, dict):
+        return {}
+
+    nested = {}
+    for key in ("agent", "subagent", "task", "child"):
+        v = payload.get(key)
+        if isinstance(v, dict):
+            nested.update(v)
+
+    agent_id = lib.first_present(
+        payload,
+        "subagentId",
+        "subagent_id",
+        "agentId",
+        "agent_id",
+        "taskId",
+        "task_id",
+        "childSessionId",
+        "child_session_id",
+        default=None,
+    )
+    if agent_id is None:
+        agent_id = lib.first_present(
+            nested,
+            "id",
+            "subagentId",
+            "subagent_id",
+            "agentId",
+            "agent_id",
+            "taskId",
+            "task_id",
+            default=None,
+        )
+    if agent_id is None:
+        agent_id = os.environ.get("GROK_SUBAGENT_ID") or os.environ.get("GROK_AGENT_ID")
+
+    agent_type = lib.first_present(
+        payload,
+        "subagentType",
+        "subagent_type",
+        "agentType",
+        "agent_type",
+        "agentName",
+        "agent_name",
+        "role",
+        default=None,
+    )
+    if agent_type is None:
+        agent_type = lib.first_present(
+            nested,
+            "type",
+            "subagentType",
+            "subagent_type",
+            "name",
+            "role",
+            default=None,
+        )
+
+    parent_sid = lib.first_present(
+        payload,
+        "parentSessionId",
+        "parent_session_id",
+        "parentId",
+        "parent_id",
+        default=None,
+    )
+    if parent_sid is None and isinstance(payload.get("parent"), dict):
+        parent_sid = lib.first_present(
+            payload["parent"], "sessionId", "session_id", "id", default=None
+        )
+
+    description = lib.first_present(
+        payload,
+        "description",
+        "prompt",
+        "task",
+        "summary",
+        default=None,
+    )
+    if description is None:
+        description = lib.first_present(nested, "description", "prompt", "summary", default=None)
+
+    status = lib.first_present(
+        payload, "status", "result", "outcome", "stopReason", "stop_reason", default=None
+    )
+    duration = lib.first_present(
+        payload, "duration_ms", "durationMs", "duration", "elapsed_ms", default=None
+    )
+    if isinstance(duration, float):
+        duration = int(duration)
+
+    out: Dict[str, Any] = {}
+    if agent_id is not None and str(agent_id).strip():
+        out["agent_id"] = str(agent_id).strip()
+    if agent_type is not None and str(agent_type).strip():
+        out["agent_type"] = str(agent_type).strip()
+    if parent_sid is not None and str(parent_sid).strip():
+        out["parent_session_id"] = lib.safe_session_id(str(parent_sid))
+    if description is not None:
+        # keep short; full prompt may be huge
+        if isinstance(description, str) and len(description) > 240:
+            out["description"] = description[:239] + "…"
+        else:
+            out["description"] = description
+    if status is not None:
+        out["status"] = status
+    if duration is not None:
+        out["duration_ms"] = duration
+    return out
+
+
+_UUID_RE = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+)
+
+
+def _agent_id_from_spawn_result(result: Any) -> Optional[str]:
+    """Pull a subagent_id out of spawn_subagent PostToolUse result text/json."""
+    if result is None:
+        return None
+    if isinstance(result, dict):
+        for k in ("subagent_id", "subagentId", "task_id", "taskId", "id", "agent_id"):
+            if result.get(k):
+                return str(result[k])
+        # nested
+        for v in result.values():
+            found = _agent_id_from_spawn_result(v)
+            if found:
+                return found
+        try:
+            result = json.dumps(result)
+        except Exception:
+            result = str(result)
+    text = str(result)
+    # prefer explicit key patterns
+    m = re.search(
+        r"(?:subagent_id|task_id|agent_id)[\"'\s:=]+([0-9a-fA-F-]{36})",
+        text,
+        re.I,
+    )
+    if m:
+        return m.group(1)
+    m = _UUID_RE.search(text)
+    return m.group(0) if m else None
+
+
+def _attach_agent_fields(ev: dict, agent: dict) -> None:
+    for k in ("agent_id", "agent_type", "parent_session_id"):
+        if agent.get(k) is not None:
+            ev[k] = agent[k]
+
+
+def _task_ids_from_tool_input(tool: str, tool_input: Any) -> List[str]:
+    """Parent-side task ids for poll/kill tools (background subagents)."""
+    if not isinstance(tool_input, dict):
+        return []
+    ids: List[str] = []
+    if tool in ("kill_command_or_subagent", "KillShell", "kill_shell"):
+        for k in ("task_id", "taskId", "subagent_id", "subagentId", "id"):
+            if tool_input.get(k):
+                ids.append(str(tool_input[k]))
+                break
+    elif tool in (
+        "get_command_or_subagent_output",
+        "TaskOutput",
+        "task_output",
+        "Await",
+    ):
+        raw = tool_input.get("task_ids") or tool_input.get("taskIds")
+        if raw is None:
+            raw = tool_input.get("task_id") or tool_input.get("taskId")
+        if isinstance(raw, (list, tuple)):
+            ids.extend(str(x) for x in raw if x is not None)
+        elif raw is not None:
+            ids.append(str(raw))
+    return ids
+
+
+def _emit_subagent_stop_for_ids(
+    session_dir: Path,
+    common: dict,
+    cfg: dict,
+    agent_ids: List[str],
+    *,
+    status: str,
+    end_t0: Optional[float] = None,
+    duration_hint_ms: Optional[int] = None,
+) -> None:
+    """Close open subagents and append subagent_stop events (fail-open)."""
+    if not agent_ids:
+        return
+    end_t0 = end_t0 if end_t0 is not None else time.time()
+    _ = cfg  # reserved for future capture_level gating
+
+    for aid in agent_ids:
+        matched_sa: Dict[str, Any] = {}
+
+        def close_one(st: dict, _aid: str = aid) -> dict:
+            nonlocal matched_sa
+            st = dict(st or {})
+            open_sa = dict(st.get("open_subagents") or {})
+            if _aid in open_sa:
+                matched_sa = dict(open_sa.pop(_aid))
+            st["open_subagents"] = open_sa
+            if matched_sa:
+                st["subagent_stops"] = int(st.get("subagent_stops") or 0) + 1
+            return st
+
+        try:
+            state = lib.with_state_lock(session_dir, close_one) or {}
+        except Exception:
+            state = {}
+            matched_sa = {}
+
+        if not matched_sa and not aid:
+            continue
+        # Only emit if we had it open (avoid duplicate stops for re-polls)
+        if not matched_sa:
+            continue
+
+        duration_ms = duration_hint_ms
+        if duration_ms is None and matched_sa.get("t0") is not None:
+            try:
+                duration_ms = int((end_t0 - float(matched_sa["t0"])) * 1000)
+            except Exception:
+                duration_ms = None
+
+        turn = int(matched_sa.get("turn") or state.get("turn") or 1)
+        seq = int(matched_sa.get("seq") or state.get("seq") or 0)
+        ev = _base_event(common, turn, seq, "subagent_stop")
+        ev["agent_id"] = aid
+        if matched_sa.get("agent_type"):
+            ev["agent_type"] = matched_sa["agent_type"]
+        if duration_ms is not None:
+            ev["duration_ms"] = max(0, int(duration_ms))
+        ev["status"] = status
+        ev["inferred"] = True
+        ev["inferred_from"] = "parent_tool"
+        if state.get("git_rev"):
+            ev["git_rev"] = state["git_rev"]
+        try:
+            lib.append_jsonl_line(session_dir / "events.jsonl", ev)
+            _maybe_rotate(session_dir, cfg)
+        except Exception:
+            pass
 
 
 def _extract_tool(payload: dict) -> Dict[str, Any]:
@@ -315,7 +576,7 @@ def handle(kind: str, payload: dict) -> None:
             "cwd": cwd,
             "model": common_model,
             "git_rev": git,
-            "plugin_version": "1.0.0",
+            "plugin_version": "1.1.0",
             "capture_level": level,
             "hook_event": lib.first_present(payload, "hookEventName", "hook_event_name"),
             "source": lib.first_present(payload, "source", "reason"),
@@ -398,6 +659,113 @@ def handle(kind: str, payload: dict) -> None:
             pass
         return
 
+    # --- subagent_start ---
+    if kind == "subagent_start":
+        agent = _extract_agent_context(payload)
+        agent_id = agent.get("agent_id") or ("anon-%d" % int(time.time() * 1000))
+
+        def bump(st: dict) -> dict:
+            st = dict(st or {})
+            st.setdefault("turn", 1)
+            if not st.get("turn"):
+                st["turn"] = 1
+            st["seq"] = int(st.get("seq") or 0) + 1
+            open_sa = dict(st.get("open_subagents") or {})
+            open_sa[agent_id] = {
+                "agent_id": agent_id,
+                "agent_type": agent.get("agent_type"),
+                "description": agent.get("description"),
+                "t0": time.time(),
+                "ts": lib.iso_now(),
+                "turn": int(st["turn"]),
+                "seq": int(st["seq"]),
+            }
+            if len(open_sa) > 100:
+                items = sorted(open_sa.items(), key=lambda kv: kv[1].get("t0") or 0)
+                open_sa = dict(items[-50:])
+            st["open_subagents"] = open_sa
+            st["subagent_starts"] = int(st.get("subagent_starts") or 0) + 1
+            return st
+
+        try:
+            state = lib.with_state_lock(session_dir, bump) or {}
+        except Exception:
+            state = {"turn": 1, "seq": 1}
+
+        turn = int(state.get("turn") or 1)
+        seq = int(state.get("seq") or 1)
+        ev = _base_event(common, turn, seq, "subagent_start")
+        _attach_agent_fields(ev, agent)
+        ev["agent_id"] = agent_id
+        if agent.get("description") is not None and level != "metadata":
+            ev["description"] = _scrub(cfg, agent["description"])
+        if state.get("git_rev"):
+            ev["git_rev"] = state["git_rev"]
+        try:
+            lib.append_jsonl_line(session_dir / "events.jsonl", ev)
+            _maybe_rotate(session_dir, cfg)
+        except Exception:
+            pass
+        return
+
+    # --- subagent_stop ---
+    if kind == "subagent_stop":
+        agent = _extract_agent_context(payload)
+        agent_id = agent.get("agent_id")
+        matched_sa: Dict[str, Any] = {}
+
+        def resolve(st: dict) -> dict:
+            nonlocal matched_sa, agent_id
+            st = dict(st or {})
+            open_sa = dict(st.get("open_subagents") or {})
+            if agent_id and agent_id in open_sa:
+                matched_sa = dict(open_sa.pop(agent_id))
+            elif open_sa:
+                # most recent open subagent
+                items = sorted(open_sa.items(), key=lambda kv: kv[1].get("t0") or 0, reverse=True)
+                aid, info = items[0]
+                matched_sa = dict(info)
+                agent_id = aid
+                open_sa.pop(aid, None)
+            st["open_subagents"] = open_sa
+            st["subagent_stops"] = int(st.get("subagent_stops") or 0) + 1
+            return st
+
+        try:
+            state = lib.with_state_lock(session_dir, resolve) or {}
+        except Exception:
+            state = {"turn": 1, "seq": 0}
+
+        if not agent_id:
+            agent_id = matched_sa.get("agent_id") or "unknown"
+        turn = int(matched_sa.get("turn") or state.get("turn") or 1)
+        seq = int(matched_sa.get("seq") or state.get("seq") or 0)
+
+        duration_ms = agent.get("duration_ms")
+        if duration_ms is None and matched_sa.get("t0") is not None:
+            try:
+                duration_ms = int((time.time() - float(matched_sa["t0"])) * 1000)
+            except Exception:
+                duration_ms = None
+
+        ev = _base_event(common, turn, seq, "subagent_stop")
+        _attach_agent_fields(ev, agent)
+        ev["agent_id"] = agent_id
+        if not ev.get("agent_type") and matched_sa.get("agent_type"):
+            ev["agent_type"] = matched_sa["agent_type"]
+        if duration_ms is not None:
+            ev["duration_ms"] = duration_ms
+        if agent.get("status") is not None:
+            ev["status"] = agent["status"]
+        if state.get("git_rev"):
+            ev["git_rev"] = state["git_rev"]
+        try:
+            lib.append_jsonl_line(session_dir / "events.jsonl", ev)
+            _maybe_rotate(session_dir, cfg)
+        except Exception:
+            pass
+        return
+
     # --- pre_tool ---
     if kind == "pre_tool":
         tinfo = _extract_tool(payload)
@@ -406,6 +774,18 @@ def handle(kind: str, payload: dict) -> None:
             return
 
         call_id_from_payload = tinfo["tool_use_id"]
+        agent = _extract_agent_context(payload)
+        # Infer agent_type from spawn_subagent args when present
+        spawn_type = None
+        spawn_desc = None
+        if tool in ("spawn_subagent", "Task", "task") and isinstance(tinfo.get("tool_input"), dict):
+            tin = tinfo["tool_input"]
+            spawn_type = tin.get("subagent_type") or tin.get("subagentType") or tin.get("agent")
+            spawn_desc = tin.get("description")
+            if spawn_type and not agent.get("agent_type"):
+                agent["agent_type"] = str(spawn_type)
+            if spawn_desc and not agent.get("description"):
+                agent["description"] = str(spawn_desc)[:240]
 
         def bump(st: dict) -> dict:
             st = dict(st or {})
@@ -417,13 +797,27 @@ def handle(kind: str, payload: dict) -> None:
             seq = int(st["seq"])
             cid = call_id_from_payload or ("%d:%d" % (turn, seq))
             open_calls = dict(st.get("open_calls") or {})
-            open_calls[cid] = {
+            entry: Dict[str, Any] = {
                 "tool": tool,
                 "ts": lib.iso_now(),
                 "seq": seq,
                 "turn": turn,
                 "t0": time.time(),
+                "agent_id": agent.get("agent_id"),
+                "agent_type": agent.get("agent_type"),
             }
+            # Parent poll/kill carry task ids used to close open subagents later
+            if isinstance(tinfo.get("tool_input"), dict):
+                tin = tinfo["tool_input"]
+                tids = _task_ids_from_tool_input(tool, tin)
+                if tids:
+                    entry["task_ids"] = tids
+                to = tin.get("timeout_ms") if isinstance(tin, dict) else None
+                if to is None and isinstance(tin, dict):
+                    to = tin.get("timeout")
+                if isinstance(to, (int, float)):
+                    entry["timeout_ms"] = int(to)
+            open_calls[cid] = entry
             # bound open_calls size
             if len(open_calls) > 200:
                 # drop oldest
@@ -431,6 +825,9 @@ def handle(kind: str, payload: dict) -> None:
                 open_calls = dict(items[-100:])
             st["open_calls"] = open_calls
             st["_last_call_id"] = cid
+            # Secondary signal: parent spawn counts (lifecycle hooks may also fire)
+            if tool in ("spawn_subagent", "Task", "task"):
+                st["spawn_subagent_calls"] = int(st.get("spawn_subagent_calls") or 0) + 1
             return st
 
         try:
@@ -442,9 +839,45 @@ def handle(kind: str, payload: dict) -> None:
         seq = int(state.get("seq") or 1)
         call_id = state.get("_last_call_id") or call_id_from_payload or ("%d:%d" % (turn, seq))
 
+        # If a new poll omits a previously polled task_id, that subagent finished
+        # (parent stopped waiting on it) — close it now even when SubagentStop is silent.
+        try:
+            if tool in (
+                "get_command_or_subagent_output",
+                "TaskOutput",
+                "task_output",
+                "Await",
+            ):
+                curr_ids = set(
+                    _task_ids_from_tool_input(tool, tinfo.get("tool_input") or {})
+                )
+                prev_ids = set(state.get("last_poll_task_ids") or [])
+                dropped = [i for i in prev_ids if i not in curr_ids]
+                if dropped:
+                    _emit_subagent_stop_for_ids(
+                        session_dir,
+                        common,
+                        cfg,
+                        dropped,
+                        status="completed",
+                    )
+
+                def save_poll(st: dict) -> dict:
+                    st = dict(st or {})
+                    st["last_poll_task_ids"] = sorted(curr_ids)
+                    return st
+
+                try:
+                    lib.with_state_lock(session_dir, save_poll)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
         ev = _base_event(common, turn, seq, "tool_call")
         ev["tool"] = tool
         ev["call_id"] = call_id
+        _attach_agent_fields(ev, agent)
         if level in ("args", "full") and tinfo["tool_input"] is not None:
             ev["args"] = _scrub(cfg, tinfo["tool_input"])
         if tinfo.get("tool_input_truncated") is not None:
@@ -467,6 +900,7 @@ def handle(kind: str, payload: dict) -> None:
 
         call_id_from_payload = tinfo["tool_use_id"]
         is_failure = kind == "post_tool_failure"
+        agent = _extract_agent_context(payload)
 
         matched: Dict[str, Any] = {}
 
@@ -525,6 +959,18 @@ def handle(kind: str, payload: dict) -> None:
         seq = int(matched.get("seq") or state.get("seq") or 0)
         call_id = matched.get("call_id") or call_id_from_payload or ("%d:%d" % (turn, seq))
 
+        # Carry agent from pre_tool open_call if post payload lacks it
+        if not agent.get("agent_id") and matched.get("agent_id"):
+            agent["agent_id"] = matched["agent_id"]
+        if not agent.get("agent_type") and matched.get("agent_type"):
+            agent["agent_type"] = matched["agent_type"]
+
+        # spawn_subagent result often embeds subagent_id — promote to agent_id
+        if tool in ("spawn_subagent", "Task", "task") and not is_failure:
+            sid_from_result = _agent_id_from_spawn_result(tinfo.get("result"))
+            if sid_from_result and not agent.get("agent_id"):
+                agent["agent_id"] = sid_from_result
+
         duration_ms = tinfo.get("duration_ms")
         if duration_ms is None and matched.get("t0") is not None:
             try:
@@ -537,6 +983,7 @@ def handle(kind: str, payload: dict) -> None:
         ev = _base_event(common, turn, seq, etype)
         ev["tool"] = tool
         ev["call_id"] = call_id
+        _attach_agent_fields(ev, agent)
         if duration_ms is not None:
             ev["duration_ms"] = duration_ms
 
@@ -579,6 +1026,51 @@ def handle(kind: str, payload: dict) -> None:
         try:
             lib.append_jsonl_line(session_dir / "events.jsonl", ev)
             _maybe_rotate(session_dir, cfg)
+        except Exception:
+            pass
+
+        # Background subagents often never get SubagentStop. Infer completion from
+        # parent poll/kill tools so duration + still_open stay accurate.
+        try:
+            task_ids = list(matched.get("task_ids") or [])
+            if not task_ids and isinstance(tinfo.get("tool_input"), dict):
+                task_ids = _task_ids_from_tool_input(tool, tinfo["tool_input"])
+            # Also probe current payload input aliases
+            if not task_ids:
+                task_ids = _task_ids_from_tool_input(tool, payload.get("toolInput") or payload.get("tool_input") or {})
+
+            if tool in ("kill_command_or_subagent", "KillShell", "kill_shell") and task_ids:
+                _emit_subagent_stop_for_ids(
+                    session_dir,
+                    common,
+                    cfg,
+                    task_ids,
+                    status="killed",
+                )
+            elif tool in (
+                "get_command_or_subagent_output",
+                "TaskOutput",
+                "task_output",
+                "Await",
+            ) and task_ids and not is_failure:
+                timeout_ms = matched.get("timeout_ms")
+                # Early return vs timeout: duration << timeout ⇒ finished
+                early = False
+                if (
+                    isinstance(timeout_ms, (int, float))
+                    and isinstance(duration_ms, (int, float))
+                    and float(timeout_ms) > 0
+                ):
+                    early = float(duration_ms) < float(timeout_ms) * 0.9
+                if early:
+                    _emit_subagent_stop_for_ids(
+                        session_dir,
+                        common,
+                        cfg,
+                        task_ids,
+                        status="completed",
+                    )
+                # else: still waiting — leave open_subagents until kill/early poll
         except Exception:
             pass
         return

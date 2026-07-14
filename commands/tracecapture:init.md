@@ -31,7 +31,8 @@ and project hooks run. The bridge is required for recording.
 2. **Start a new Grok session** (hooks load only at session start).
 3. Confirm hooks are loaded: `/hooks` or `Ctrl+L` → Hooks tab. Look for
    **global/tracecapture** on `SessionStart`, `UserPromptSubmit`, `PreToolUse`,
-   `PostToolUse`, `PostToolUseFailure`, `Stop`, `SessionEnd`.
+   `PostToolUse`, `PostToolUseFailure`, `SubagentStart`, `SubagentStop`,
+   `Stop`, `SessionEnd`.
 4. If still missing: `grok plugin install . --trust` then
    `grok plugin enable tracecapture`, re-run `/tracecapture:init`, restart.
 5. Privacy one-liner (always print):

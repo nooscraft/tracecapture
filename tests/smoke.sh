@@ -38,6 +38,26 @@ printf '%s' '{"sessionId":"smoke-demo","toolName":"run_terminal_command","toolUs
 printf '%s' '{"sessionId":"smoke-demo","toolName":"run_terminal_command","toolUseId":"c3","error":"exit 1","errorMessage":"exit 1","duration_ms":3}' \
   | "$ROOT/scripts/record.sh" post_tool_failure
 
+# subagent lifecycle + tagged tool call
+printf '%s' '{"sessionId":"smoke-demo","subagentId":"sa-explore-1","subagentType":"explore","description":"find hooks"}' \
+  | "$ROOT/scripts/record.sh" subagent_start
+
+printf '%s' '{"sessionId":"smoke-demo","subagentId":"sa-explore-1","toolName":"grep","toolUseId":"c4","toolInput":{"pattern":"SubagentStart"}}' \
+  | "$ROOT/scripts/record.sh" pre_tool
+
+printf '%s' '{"sessionId":"smoke-demo","subagentId":"sa-explore-1","toolName":"grep","toolUseId":"c4","toolResponse":"ok","duration_ms":8}' \
+  | "$ROOT/scripts/record.sh" post_tool
+
+printf '%s' '{"sessionId":"smoke-demo","subagentId":"sa-explore-1","subagentType":"explore","status":"completed","duration_ms":120}' \
+  | "$ROOT/scripts/record.sh" subagent_stop
+
+# parent spawn_subagent tool (secondary count signal)
+printf '%s' '{"sessionId":"smoke-demo","toolName":"spawn_subagent","toolUseId":"c5","toolInput":{"subagent_type":"plan","description":"design fix","prompt":"plan it"}}' \
+  | "$ROOT/scripts/record.sh" pre_tool
+
+printf '%s' '{"sessionId":"smoke-demo","toolName":"spawn_subagent","toolUseId":"c5","toolResponse":"subagent_id=019f5fb9-5c8f-71e3-8a24-b1aebfdfde99","duration_ms":5}' \
+  | "$ROOT/scripts/record.sh" post_tool
+
 printf '%s' '{"sessionId":"smoke-demo","last_assistant_message":"Listed files and read README."}' \
   | "$ROOT/scripts/record.sh" stop
 
@@ -63,6 +83,16 @@ grep -q '"type":"prompt"' "$EVENTS"
 grep -q '"type":"tool_call".*"call_id":"c1"\|"call_id":"c1".*"type":"tool_call"' "$EVENTS" || grep -q '"call_id":"c1"' "$EVENTS"
 grep -q '"type":"tool_result"\|"type":"error"' "$EVENTS"
 grep -q '"type":"assistant"' "$EVENTS"
+
+echo "== checks: subagents =="
+grep -q '"type":"subagent_start"' "$EVENTS"
+grep -q '"type":"subagent_stop"' "$EVENTS"
+grep -q '"agent_id":"sa-explore-1"' "$EVENTS"
+grep -q '"agent_type":"explore"' "$EVENTS"
+python3 "$ROOT/scripts/cli.py" report --session smoke-demo | tee /tmp/tc-smoke-report.txt
+grep -q 'Subagents:' /tmp/tc-smoke-report.txt
+grep -Eq 'started=1|count=1' /tmp/tc-smoke-report.txt
+grep -q 'explore' /tmp/tc-smoke-report.txt
 
 echo "== checks: fail-open on read-only storage =="
 RO="${GROK_PLUGIN_DATA}/readonly-traces"

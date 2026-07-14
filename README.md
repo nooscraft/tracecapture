@@ -102,11 +102,14 @@ read **defensively** (camelCase and snake_case aliases).
 | Tool call | `PreToolUse` (all tools) | `toolName`/`tool_name`, `toolInput`/`tool_input`, `toolUseId`/`tool_use_id`, `toolInputTruncated` |
 | Tool result | `PostToolUse` (all tools) | Same tool id fields; result probes: `toolResponse`, `tool_response`, `toolResult`, `tool_result`, `result`, `output`; `duration_ms`/`durationMs`/`duration` |
 | Tool failure | `PostToolUseFailure` | Same + `error` / `errorMessage` |
+| Subagent start | `SubagentStart` | `subagentId`/`agent_id`/`task_id`, `subagentType`/`agent_type`, `description`/`prompt` (aliases) |
+| Subagent stop | `SubagentStop` (alias `SubagentEnd`) | same ids + `duration_ms` / `status` when present |
 | Turn end | `Stop` | `last_assistant_message` / `assistant_message` / `response` / `text` / `reason` |
 | Session end | `SessionEnd` | session id; updates manifest `ended_at` |
 
 Also always accepted from the environment: `GROK_SESSION_ID`,
-`GROK_WORKSPACE_ROOT`, `GROK_PLUGIN_ROOT`, `GROK_PLUGIN_DATA`, `GROK_HOOK_EVENT`.
+`GROK_WORKSPACE_ROOT`, `GROK_PLUGIN_ROOT`, `GROK_PLUGIN_DATA`, `GROK_HOOK_EVENT`,
+and when set `GROK_SUBAGENT_ID` / `GROK_AGENT_ID`.
 
 ### Honesty notes
 
@@ -118,8 +121,13 @@ Also always accepted from the environment: `GROK_SESSION_ID`,
   field names are not fully specified in the user-guide example — the recorder
   probes common aliases and, if none are present, stores
   `result.content_present: false` rather than inventing content.
-- Lifecycle events (`SessionStart`, `UserPromptSubmit`, `Stop`, `SessionEnd`)
-  reject matchers; tool events omit matcher so **all tools** match.
+- Lifecycle events (`SessionStart`, `UserPromptSubmit`, `Stop`, `SessionEnd`,
+  `SubagentStart`, `SubagentStop`) reject matchers; tool events omit matcher so
+  **all tools** match.
+- **Subagent tool calls** are recorded only if Grok fires Pre/PostToolUse for
+  the child **and** the payload (or env) carries an agent id. Parent
+  `spawn_subagent` is always a normal tool_call. Report falls back to
+  `spawn_tool_calls` when lifecycle hooks are empty.
 
 ## Correlation model
 
@@ -128,8 +136,10 @@ Per-session state: `traces/<session-id>/.state.json` (atomic update under flock)
 | Hook | Effect |
 |------|--------|
 | `UserPromptSubmit` | emit `prompt`, `turn++`, `seq = 0` |
-| `PreToolUse` | `seq++`, emit `tool_call` with `call_id` = payload id or `turn:seq` |
+| `PreToolUse` | `seq++`, emit `tool_call` with `call_id` = payload id or `turn:seq`; optional `agent_id`/`agent_type` |
 | `PostToolUse` / failure | emit `tool_result` / `error` matched by `call_id` (fallback: nearest open same tool); `duration_ms` from payload or wall clock since pre |
+| `SubagentStart` | emit `subagent_start`, track open subagent wall clock |
+| `SubagentStop` | emit `subagent_stop` with `duration_ms` (payload or wall clock) |
 | `Stop` | emit `assistant` (`turn_end: true`) |
 | `SessionEnd` | emit `session_end`, clear open calls |
 
@@ -154,9 +164,11 @@ traces/<session-id>/
   "session_id": "...",
   "turn": 3,
   "seq": 2,
-  "type": "prompt|tool_call|tool_result|assistant|error|session_end",
+  "type": "prompt|tool_call|tool_result|assistant|error|session_end|subagent_start|subagent_stop",
   "tool": "read_file",
   "call_id": "3:2",
+  "agent_id": "optional-subagent-or-task-id",
+  "agent_type": "explore|plan|general-purpose|…",
   "args": { },
   "result": { "ok": true, "exit": 0, "content": "…" },
   "duration_ms": 41,
@@ -230,7 +242,7 @@ Env overrides: `TRACECAPTURE_ENABLED`, `TRACECAPTURE_CAPTURE_LEVEL`,
 |---------|---------|
 | `/tracecapture:init` | Scaffold config, print privacy disclosure + storage path |
 | `/tracecapture` | Reconstruct timeline (`--session`, `--tail`, `--tool`, `--errors`) |
-| `/tracecapture:report` | Per-tool counts, error rate, p50/p95, arg shapes → `report.json` |
+| `/tracecapture:report` | Per-tool counts, error rate, p50/p95, arg shapes, subagent count/times → `report.json` |
 | `/tracecapture:export` | `--to jsonl` or `--to toolfidelity` (local only) |
 
 ### Export → toolfidelity
@@ -373,7 +385,7 @@ Checklist:
 | 2. **Enabled** | `grok plugin enable tracecapture` — or add `"tracecapture"` under `[plugins] enabled` in `~/.grok/config.toml` |
 | 3. **Global bridge** | `ls ~/.grok/hooks/tracecapture.json` — re-run `/tracecapture:init` if missing |
 | 4. **New session** | Quit and reopen Grok (or a new headless `-p` run). Mid-session install does not attach hooks |
-| 5. Hooks visible | `/hooks` (or Ctrl+L → Hooks). Look for **global/tracecapture** on SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, PostToolUseFailure, Stop, SessionEnd |
+| 5. Hooks visible | `/hooks` (or Ctrl+L → Hooks). Look for **global/tracecapture** on SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, PostToolUseFailure, SubagentStart, SubagentStop, Stop, SessionEnd |
 | 6. Capture not off | Config `enabled: true` (default). Env `TRACECAPTURE_ENABLED=0` disables writes |
 | 7. Traces path | `$GROK_PLUGIN_DATA/traces/` or fallback `~/.grok/tracecapture/traces/` |
 

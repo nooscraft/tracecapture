@@ -137,6 +137,29 @@ def cmd_inspect(args) -> int:
             else:
                 body = _short(text, 200)
             print("%s[%s] ASSIST  %s" % (indent, ts, body))
+        elif t == "subagent_start":
+            print(
+                "%s[%s] SA_START agent_id=%s type=%s %s"
+                % (
+                    indent,
+                    ts,
+                    e.get("agent_id"),
+                    e.get("agent_type"),
+                    _short(e.get("description"), 80) if e.get("description") else "",
+                )
+            )
+        elif t == "subagent_stop":
+            print(
+                "%s[%s] SA_STOP  agent_id=%s type=%s duration_ms=%s status=%s"
+                % (
+                    indent,
+                    ts,
+                    e.get("agent_id"),
+                    e.get("agent_type"),
+                    e.get("duration_ms"),
+                    e.get("status"),
+                )
+            )
         elif t == "session_end":
             print("%s[%s] SESSION_END" % (indent, ts))
         else:
@@ -192,6 +215,195 @@ def _percentile(sorted_vals: List[float], p: float) -> Optional[float]:
     return float(sorted_vals[f] + (sorted_vals[c] - sorted_vals[f]) * (k - f))
 
 
+def _parse_ts(ts: Any) -> Optional[datetime]:
+    if not ts or not isinstance(ts, str):
+        return None
+    try:
+        return datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except Exception:
+        return None
+
+
+def _ms_between(ts_a: Any, ts_b: Any) -> Optional[int]:
+    da, db = _parse_ts(ts_a), _parse_ts(ts_b)
+    if not da or not db:
+        return None
+    return max(0, int((db - da).total_seconds() * 1000))
+
+
+def _task_ids_from_args(tool: str, args: Any) -> List[str]:
+    if not isinstance(args, dict):
+        return []
+    ids: List[str] = []
+    if tool in ("kill_command_or_subagent", "KillShell", "kill_shell"):
+        for k in ("task_id", "taskId", "subagent_id", "subagentId", "id"):
+            if args.get(k):
+                ids.append(str(args[k]))
+                break
+    elif tool in (
+        "get_command_or_subagent_output",
+        "TaskOutput",
+        "task_output",
+        "Await",
+    ):
+        raw = args.get("task_ids") or args.get("taskIds")
+        if raw is None:
+            raw = args.get("task_id") or args.get("taskId")
+        if isinstance(raw, (list, tuple)):
+            ids.extend(str(x) for x in raw if x is not None)
+        elif raw is not None:
+            ids.append(str(raw))
+    return ids
+
+
+def synthesize_subagent_stops(events: List[dict]) -> List[dict]:
+    """Infer subagent_stop when Grok never fires SubagentStop (common for background agents).
+
+    Signals (parent session tools):
+      - kill_command_or_subagent(task_id) → killed
+      - get_command_or_subagent_output returning early vs timeout → completed
+      - task_id dropped from a later poll set → completed at previous poll end
+      - last poll for an id, then parent continues other work → completed at last poll end
+    """
+    starts: Dict[str, dict] = {}
+    stopped: set = set()
+    for e in events:
+        t = e.get("type")
+        aid = e.get("agent_id")
+        if t == "subagent_start" and aid:
+            starts[str(aid)] = e
+        elif t == "tool_result" and e.get("tool") in ("spawn_subagent", "Task", "task") and aid:
+            starts.setdefault(
+                str(aid),
+                {
+                    "ts": e.get("ts"),
+                    "agent_id": str(aid),
+                    "agent_type": e.get("agent_type") or "unknown",
+                    "type": "subagent_start",
+                },
+            )
+        elif t == "subagent_stop" and aid:
+            stopped.add(str(aid))
+
+    calls_by_id: Dict[str, dict] = {}
+    for e in events:
+        if e.get("type") == "tool_call" and e.get("call_id"):
+            calls_by_id[str(e["call_id"])] = e
+
+    completions: Dict[str, dict] = {}  # agent_id -> {ts, status, source}
+    poll_ends: List[tuple] = []  # (end_ts, set(ids), early)
+
+    for e in events:
+        if e.get("type") not in ("tool_result", "error"):
+            continue
+        tool = e.get("tool") or ""
+        call = calls_by_id.get(str(e.get("call_id") or "")) or {}
+        args = call.get("args") if isinstance(call.get("args"), dict) else {}
+        tids = _task_ids_from_args(tool, args)
+
+        if tool in ("kill_command_or_subagent", "KillShell", "kill_shell") and tids:
+            for tid in tids:
+                completions[tid] = {
+                    "ts": e.get("ts"),
+                    "status": "killed",
+                    "source": "kill",
+                }
+
+        if tool in (
+            "get_command_or_subagent_output",
+            "TaskOutput",
+            "task_output",
+            "Await",
+        ) and tids:
+            timeout = args.get("timeout_ms")
+            if timeout is None:
+                timeout = args.get("timeout")
+            dur = e.get("duration_ms")
+            early = False
+            if isinstance(timeout, (int, float)) and isinstance(dur, (int, float)) and timeout > 0:
+                early = float(dur) < float(timeout) * 0.9
+            poll_ends.append((e.get("ts"), set(tids), early))
+            if early:
+                for tid in tids:
+                    completions.setdefault(
+                        tid,
+                        {
+                            "ts": e.get("ts"),
+                            "status": "completed",
+                            "source": "poll_early",
+                        },
+                    )
+
+    # Dropped from a subsequent poll set
+    for i in range(len(poll_ends) - 1):
+        ts_i, ids_i, _ = poll_ends[i]
+        _ts_j, ids_j, _ = poll_ends[i + 1]
+        for tid in ids_i - ids_j:
+            completions.setdefault(
+                tid,
+                {"ts": ts_i, "status": "completed", "source": "dropped_from_poll"},
+            )
+
+    # Last poll for id, then parent kept working without that id
+    last_ts_by_id: Dict[str, str] = {}
+    for ts, ids, _early in poll_ends:
+        if not ts:
+            continue
+        for tid in ids:
+            last_ts_by_id[tid] = ts
+
+    for tid, last_ts in last_ts_by_id.items():
+        if tid in completions or tid in stopped:
+            continue
+        later_parent = False
+        for e in events:
+            ets = e.get("ts")
+            if not ets or ets <= last_ts:
+                continue
+            if e.get("type") in ("tool_call", "assistant", "prompt", "session_end"):
+                # ignore further polls that still include tid
+                if e.get("type") == "tool_call" and e.get("tool") in (
+                    "get_command_or_subagent_output",
+                    "TaskOutput",
+                    "task_output",
+                    "Await",
+                ):
+                    args = e.get("args") if isinstance(e.get("args"), dict) else {}
+                    if tid in _task_ids_from_args(e.get("tool") or "", args):
+                        continue
+                later_parent = True
+                break
+        if later_parent:
+            completions[tid] = {
+                "ts": last_ts,
+                "status": "completed",
+                "source": "last_poll_parent_continued",
+            }
+
+    synthetic: List[dict] = []
+    for tid, comp in completions.items():
+        if tid in stopped:
+            continue
+        start = starts.get(tid)
+        if not start:
+            continue
+        dur = _ms_between(start.get("ts"), comp.get("ts"))
+        synthetic.append(
+            {
+                "type": "subagent_stop",
+                "ts": comp.get("ts"),
+                "session_id": start.get("session_id"),
+                "agent_id": tid,
+                "agent_type": start.get("agent_type") or "unknown",
+                "duration_ms": dur,
+                "status": comp.get("status"),
+                "inferred": True,
+                "inferred_from": comp.get("source"),
+            }
+        )
+    return synthetic
+
+
 def cmd_report(args) -> int:
     traces, fallback, cfg = _traces()
     sessions: List[Path] = []
@@ -220,6 +432,11 @@ def cmd_report(args) -> int:
                     pass
             events.append(e)
 
+    # Infer missing SubagentStop (background agents) for accurate times / still_open
+    inferred_stops = synthesize_subagent_stops(events)
+    if inferred_stops:
+        events = list(events) + inferred_stops
+
     # aggregates
     tool_counts: Counter = Counter()
     tool_errors: Counter = Counter()
@@ -229,6 +446,18 @@ def cmd_report(args) -> int:
     turns_total = set()
     prompts = 0
     assistants = 0
+    # subagents
+    sa_starts = 0
+    sa_stops = 0
+    sa_inferred_stops = 0
+    sa_durations: List[float] = []
+    sa_by_type: Dict[str, Dict[str, Any]] = defaultdict(
+        lambda: {"starts": 0, "stops": 0, "durations_ms": []}
+    )
+    sa_open_ids: set = set()
+    sa_seen_ids: set = set()
+    tool_calls_by_agent: Counter = Counter()
+    spawn_tool_calls = 0
 
     for e in events:
         t = e.get("type")
@@ -239,9 +468,33 @@ def cmd_report(args) -> int:
                 turns_total.add(turn_key)
         elif t == "assistant":
             assistants += 1
+        elif t == "subagent_start":
+            sa_starts += 1
+            aid = e.get("agent_id") or "?"
+            atype = e.get("agent_type") or "unknown"
+            sa_seen_ids.add(aid)
+            sa_open_ids.add(aid)
+            sa_by_type[atype]["starts"] += 1
+        elif t == "subagent_stop":
+            sa_stops += 1
+            if e.get("inferred"):
+                sa_inferred_stops += 1
+            aid = e.get("agent_id") or "?"
+            atype = e.get("agent_type") or "unknown"
+            sa_seen_ids.add(aid)
+            sa_open_ids.discard(aid)
+            sa_by_type[atype]["stops"] += 1
+            dur = e.get("duration_ms")
+            if isinstance(dur, (int, float)):
+                sa_durations.append(float(dur))
+                sa_by_type[atype]["durations_ms"].append(float(dur))
         elif t == "tool_call":
             tool = e.get("tool") or "?"
             tool_counts[tool] += 1
+            if tool in ("spawn_subagent", "Task", "task"):
+                spawn_tool_calls += 1
+            agent_key = e.get("agent_id") or "main"
+            tool_calls_by_agent[agent_key] += 1
             if e.get("turn") is not None:
                 turns_with_tools.add(turn_key)
                 turns_total.add(turn_key)
@@ -265,6 +518,51 @@ def cmd_report(args) -> int:
 
     turns_no_tools = len(turns_total - turns_with_tools) if turns_total else 0
 
+    sa_durs_sorted = sorted(sa_durations)
+    subagents_report: Dict[str, Any] = {
+        "started": sa_starts,
+        "stopped": sa_stops,
+        "stopped_inferred": sa_inferred_stops,
+        "unique_ids": len(sa_seen_ids),
+        "still_open": len(sa_open_ids),
+        "spawn_tool_calls": spawn_tool_calls,
+        # Prefer lifecycle starts; fall back to parent spawn_subagent tool count
+        "count": sa_starts if sa_starts else spawn_tool_calls,
+        "duration_ms": {
+            "count": len(sa_durs_sorted),
+            "p50": _percentile(sa_durs_sorted, 0.50),
+            "p95": _percentile(sa_durs_sorted, 0.95),
+            "max": sa_durs_sorted[-1] if sa_durs_sorted else None,
+            "sum": sum(sa_durs_sorted) if sa_durs_sorted else 0.0,
+        },
+        "by_type": {},
+        "tool_calls_by_agent": dict(tool_calls_by_agent.most_common(20)),
+        "inferred_stops": [
+            {
+                "agent_id": e.get("agent_id"),
+                "agent_type": e.get("agent_type"),
+                "duration_ms": e.get("duration_ms"),
+                "status": e.get("status"),
+                "inferred_from": e.get("inferred_from"),
+                "ts": e.get("ts"),
+            }
+            for e in inferred_stops
+        ],
+    }
+    for atype, info in sorted(sa_by_type.items()):
+        durs = sorted(info["durations_ms"])
+        subagents_report["by_type"][atype] = {
+            "starts": info["starts"],
+            "stops": info["stops"],
+            "duration_ms": {
+                "count": len(durs),
+                "p50": _percentile(durs, 0.50),
+                "p95": _percentile(durs, 0.95),
+                "max": durs[-1] if durs else None,
+                "sum": sum(durs) if durs else 0.0,
+            },
+        }
+
     report = {
         "generated_at": lib.iso_now(),
         "traces_root": str(traces),
@@ -275,6 +573,7 @@ def cmd_report(args) -> int:
         "turns_total": len(turns_total),
         "turns_with_tools": len(turns_with_tools),
         "turns_with_no_tools": turns_no_tools,
+        "subagents": subagents_report,
         "tools": {},
         "top_failing_tools": [],
     }
@@ -358,6 +657,54 @@ def cmd_report(args) -> int:
             continue
         top = ", ".join("%s×%d" % (s or "<empty>", n) for s, n in shapes[:3])
         print("  %s: %s" % (tool, top))
+
+    sa = report["subagents"]
+    print("\nSubagents:")
+    print(
+        "  count=%s  started=%s  stopped=%s  still_open=%s  spawn_tool_calls=%s"
+        % (
+            sa.get("count"),
+            sa.get("started"),
+            sa.get("stopped"),
+            sa.get("still_open"),
+            sa.get("spawn_tool_calls"),
+        )
+    )
+    if sa.get("stopped_inferred"):
+        print(
+            "  (of which %s stop(s) inferred from parent poll/kill — SubagentStop did not fire)"
+            % sa.get("stopped_inferred")
+        )
+    sd = sa.get("duration_ms") or {}
+    if sd.get("count"):
+        print(
+            "  wall time: p50=%s ms  p95=%s ms  max=%s ms  sum=%s ms  (n=%s)"
+            % (
+                _num(sd.get("p50")),
+                _num(sd.get("p95")),
+                _num(sd.get("max")),
+                _num(sd.get("sum")),
+                sd.get("count"),
+            )
+        )
+    if sa.get("by_type"):
+        print("  by type:")
+        for atype, info in sa["by_type"].items():
+            d = info.get("duration_ms") or {}
+            print(
+                "    %-20s starts=%s stops=%s p50_ms=%s max_ms=%s"
+                % (
+                    atype[:20],
+                    info.get("starts"),
+                    info.get("stops"),
+                    _num(d.get("p50")),
+                    _num(d.get("max")),
+                )
+            )
+    if sa.get("tool_calls_by_agent"):
+        print("  tool calls by agent_id (main = parent / untagged):")
+        for aid, n in list(sa["tool_calls_by_agent"].items())[:10]:
+            print("    %s: %d" % (aid, n))
 
     out_path = getattr(args, "json_path", None) or getattr(args, "json", None)
     if not out_path:
@@ -574,6 +921,8 @@ def _install_global_hook_bridge(root: Path) -> Path:
         "PreToolUse": ("pre_tool", 3),
         "PostToolUse": ("post_tool", 3),
         "PostToolUseFailure": ("post_tool_failure", 3),
+        "SubagentStart": ("subagent_start", 3),
+        "SubagentStop": ("subagent_stop", 3),
         "Stop": ("stop", 3),
         "SessionEnd": ("session_end", 5),
     }
